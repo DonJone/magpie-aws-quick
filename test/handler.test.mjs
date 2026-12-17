@@ -893,37 +893,6 @@ test('usage across agentic steps reports the latest prompt, not the sum', async 
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
-test('cancelling a silent SSE response stops generation', { timeout: 5000 }, async () => {
-  const started = Promise.withResolvers()
-  const server = await startFakeQuick({ script: () => { started.resolve(); return [] } })
-  try {
-    const response = await handleChatCompletions({
-      body: { model: 'smart', stream: true, messages: [{ role: 'user', content: 'wait' }] },
-      options: { headerWaitMs: 40, idleTimeoutMs: 5000 }, outpostMgr: fakeMgr(server),
-    })
-    await started.promise
-    await response.body.cancel()
-    for (let attempt = 0; attempt < 30 && !server.state.stopGenerations.length; attempt++) {
-      await new Promise(resolve => setTimeout(resolve, 10))
-    }
-    assert.equal(server.state.stopGenerations.length, 1)
-  } finally { await server.close() }
-})
-
-test('the Magpie fetch adapter honors the Request abort signal', async () => {
-  const { _internal } = await import('../index.mjs')
-  const server = await startFakeQuick({})
-  try {
-    const send = _internal.makeFetch(fakeMgr(server), {})
-    const response = await send(new Request('http://localhost/v1/chat/completions', {
-      method: 'POST', signal: AbortSignal.abort(),
-      body: JSON.stringify({ model: 'smart', messages: [{ role: 'user', content: 'cancelled' }] }),
-    }))
-    assert.equal(response.status, 499)
-    assert.equal(server.state.userMessages.length, 0)
-  } finally { await server.close() }
-})
-
 test('streaming returns headers after headerWaitMs even while Quick is silent', async () => {
   let emitted = false
   const f = await startFakeQuick({
@@ -1028,6 +997,37 @@ test('idle watchdog aborts a silent turn, sends stop_generation, never retries',
   } finally {
     await f.close()
   }
+})
+
+test('cancelling a silent SSE response stops generation', { timeout: 5000 }, async () => {
+  const started = Promise.withResolvers()
+  const server = await startFakeQuick({ script: () => { started.resolve(); return [] } })
+  try {
+    const response = await handleChatCompletions({
+      body: { model: 'smart', stream: true, messages: [{ role: 'user', content: 'wait' }] },
+      options: { headerWaitMs: 40, idleTimeoutMs: 5000 }, outpostMgr: fakeMgr(server),
+    })
+    await started.promise
+    await response.body.cancel()
+    for (let attempt = 0; attempt < 30 && !server.state.stopGenerations.length; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    assert.equal(server.state.stopGenerations.length, 1)
+  } finally { await server.close() }
+})
+
+test('the Magpie fetch adapter honors the Request abort signal', async () => {
+  const { _internal } = await import('../index.mjs')
+  const server = await startFakeQuick({})
+  try {
+    const send = _internal.makeFetch(fakeMgr(server), {})
+    const response = await send(new Request('http://localhost/v1/chat/completions', {
+      method: 'POST', signal: AbortSignal.abort(),
+      body: JSON.stringify({ model: 'smart', messages: [{ role: 'user', content: 'cancelled' }] }),
+    }))
+    assert.equal(response.status, 499)
+    assert.equal(server.state.userMessages.length, 0)
+  } finally { await server.close() }
 })
 
 test('client abort during silence ends the turn promptly and sends stop_generation', async () => {
