@@ -893,6 +893,18 @@ test('usage across agentic steps reports the latest prompt, not the sum', async 
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
+test('concurrent requests on one outpost share a single socket handshake', async () => {
+  const server = await startFakeQuick({})
+  try {
+    const outpost = await fakeMgr(server).ensure()
+    const outpostMgr = { ensure: async () => outpost }
+    const send = messages => handleChatCompletions({ body: { model: 'smart', messages }, outpostMgr })
+    const replies = await Promise.all([send([{ role: 'user', content: 'one' }]), send([{ role: 'user', content: 'two' }])])
+    assert.deepEqual(replies.map(reply => reply.status), [200, 200])
+    assert.equal(server.state.sessionConnects.length, 1)
+  } finally { await server.close() }
+})
+
 test('streaming returns headers after headerWaitMs even while Quick is silent', async () => {
   let emitted = false
   const f = await startFakeQuick({
