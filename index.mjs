@@ -40,6 +40,7 @@
  *   streamContinuations automatic in-stream continuations on mid-stream server cutoffs before visible output (default 1; 0 = off)
  *   thinkOnlyStallMs a reasoning-only turn cut off after this long (and out of continuations) fails as a non-retryable 422 (default 240000)
  *   showQuickTools surface Quick's own tool_start events as [Quick: name] reasoning lines (default true)
+ *   webSearch    control Quick's built-in web search when client tools are present: omitted = auto (off only when client declares its own web_search/WebSearch tool), true = always allow Quick's built-in search, false = always disable Quick's built-in search
  *   stableDeviceId direct sessions send a stable per-account device id as outpostId, like the desktop (default true; false = empty)
  *   splitContext send oversized input in acknowledged turns (default false, uses additional requests)
  *   primeFastMode downgrade priming/acknowledgement frames (splitContext's STORED-N chunks, oversized permission-review policy priming) to agent_mode 'fast'; the final/review turn always answers in the caller's requested mode (default true)

@@ -2324,6 +2324,57 @@ test('clientWebSearchNote handles WebSearch, non-colliding search tools, unrelat
   }
 })
 
+test('web_search_enabled is only forced off when client declares a search tool (or webSearch=false), and jsonMode carries the web search note', async () => {
+  const f = await startFakeQuick({})
+  try {
+    const fileTools = [{ type: 'function', function: { name: 'Read', parameters: { type: 'object', properties: { file_path: { type: 'string' } } } } }]
+    const searchTools = [
+      ...fileTools,
+      { type: 'function', function: { name: 'WebSearch', parameters: { type: 'object', properties: { query: { type: 'string' } } } } },
+    ]
+
+    // 1. Client has only non-search tools -> Quick built-in web search stays enabled (not forced false)
+    const r1 = await handleChatCompletions({
+      body: { model: 'balance', tools: fileTools, messages: [{ role: 'user', content: 'search latest news' }] },
+      outpostMgr: fakeMgr(f), options: { identity: 'ws-auto-no-search', log: () => {} },
+    })
+    assert.equal(r1.status, 200)
+    await r1.json()
+    assert.equal(f.state.userMessages.at(-1).payload.web_search_enabled, undefined)
+
+    // 2. Client has WebSearch in default jsonMode -> Quick built-in search forced false AND jsonMode note bridges client_WebSearch
+    const r2 = await handleChatCompletions({
+      body: { model: 'balance', tools: searchTools, messages: [{ role: 'user', content: 'search latest news' }] },
+      outpostMgr: fakeMgr(f), options: { identity: 'ws-auto-with-search', log: () => {} },
+    })
+    assert.equal(r2.status, 200)
+    await r2.json()
+    const p2 = f.state.userMessages.at(-1).payload
+    assert.equal(p2.web_search_enabled, false)
+    assert.match(p2.custom_prompt, /Web search note:.*`WebSearch`.*`client_WebSearch`.*need_tool block/)
+
+    // 3. Explicit webSearch: false disables Quick built-in search even without client search tools
+    const r3 = await handleChatCompletions({
+      body: { model: 'balance', tools: fileTools, messages: [{ role: 'user', content: 'hi' }] },
+      outpostMgr: fakeMgr(f), options: { identity: 'ws-force-off', webSearch: false, log: () => {} },
+    })
+    assert.equal(r3.status, 200)
+    await r3.json()
+    assert.equal(f.state.userMessages.at(-1).payload.web_search_enabled, false)
+
+    // 4. Explicit webSearch: true allows Quick built-in search even when client has WebSearch
+    const r4 = await handleChatCompletions({
+      body: { model: 'balance', tools: searchTools, messages: [{ role: 'user', content: 'hi' }] },
+      outpostMgr: fakeMgr(f), options: { identity: 'ws-force-on', webSearch: true, log: () => {} },
+    })
+    assert.equal(r4.status, 200)
+    await r4.json()
+    assert.equal(f.state.userMessages.at(-1).payload.web_search_enabled, undefined)
+  } finally {
+    await f.close()
+  }
+})
+
 test('smart mode uses honest JSON framing without <tool_call>, strips <system-reminder>, and completes multi-turn tool calls', async () => {
   let turn = 0
   const f = await startFakeQuick({
