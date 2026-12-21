@@ -205,6 +205,36 @@ test('huge system prompt + large toolset still delivers the user question', asyn
   assert.ok(frameBytes(p.thread_id, p) <= UPSTREAM_TEXT_LIMIT)
 })
 
+test('reusing a thread claims every cached alias of that thread', async () => {
+  const gate = Promise.withResolvers()
+  const server = await startFakeQuick({ script: async payload => {
+    if (payload.text === 'next') await gate.promise
+    return defaultScript(payload)
+  } })
+  try {
+    const outpost = await fakeMgr(server).ensure()
+    const outpostMgr = { ensure: async () => outpost }
+    const sessions = createSessionStore()
+    const messages = [{ role: 'user', content: 'opening' }]
+    const send = (history, sessionKey) => handleChatCompletions({ body: { model: 'smart', messages: history }, sessions, outpostMgr, options: { sessionKey } })
+    const first = await send(messages, 'same')
+    const reply = (await first.json()).choices[0].message
+    const threadId = server.state.userMessages.at(-1).threadId
+    assert.ok(sessions.findEntry(entry => entry.threadId === threadId), 'the first turn cached the thread')
+    messages.push(reply, { role: 'user', content: 'next' })
+    const pending = send(messages, 'same')
+    for (let attempt = 0; attempt < 100 && server.state.userMessages.length < 2; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    assert.equal(server.state.userMessages.length, 2)
+    assert.equal(sessions.findEntry(entry => entry.threadId === threadId), undefined, 'every alias must be claimed with the thread')
+    gate.resolve()
+    const second = await pending
+    assert.equal(second.status, 200)
+    assert.equal(server.state.userMessages.at(-1).threadId, threadId)
+  } finally { await server.close() }
+})
+
 test('thread reuse: extended conversation continues the same thread with delta only', async () => {
   const sessions = createSessionStore()
   const u1 = { role: 'user', content: 'remember teal' }
@@ -342,6 +372,18 @@ test('session-key does not leak across different session ids', async () => {
   await r2.json()
   const msgs = fake.state.userMessages
   assert.notEqual(msgs.at(-1).threadId, msgs.at(-2).threadId, 'different session id must not resume')
+})
+
+test('concurrent requests on one outpost share a single socket handshake', async () => {
+  const server = await startFakeQuick({})
+  try {
+    const outpost = await fakeMgr(server).ensure()
+    const outpostMgr = { ensure: async () => outpost }
+    const send = messages => handleChatCompletions({ body: { model: 'smart', messages }, outpostMgr })
+    const replies = await Promise.all([send([{ role: 'user', content: 'one' }]), send([{ role: 'user', content: 'two' }])])
+    assert.deepEqual(replies.map(reply => reply.status), [200, 200])
+    assert.equal(server.state.sessionConnects.length, 1)
+  } finally { await server.close() }
 })
 
 test('session_connect carries surface/outpost/appVersion; ping gets pong', async () => {
@@ -620,9 +662,27 @@ test('splitContext is opt-in, works on every mode, and rejects excessive input b
     for (const model of ['smart', 'fast']) {
       const oversized = await send(model, { splitContext: true })
       assert.equal(oversized.status, 413)
-      assert.equal((await oversized.json()).error.type, 'invalid_request_error')
+      const { error } = await oversized.json()
+      assert.equal(error.type, 'invalid_request_error')
+      assert.match(error.message, /512 KiB/)
     }
     assert.equal(server.state.userMessages.length, 2)
+  } finally { await server.close() }
+})
+
+test('splitContext falls back to compact tool signatures when the tool list crowds out the final frame', async () => {
+  const properties = Object.fromEntries(Array.from({ length: 25 }, (_, index) => [`flag_${index}`, { type: 'boolean' }]))
+  const tools = Array.from({ length: 80 }, (_, index) => ({ name: `mcp__local__query_${index}`, parameters: { type: 'object', properties, required: ['flag_0'] } }))
+  const server = await startFakeQuick({ script: acknowledge })
+  try {
+    const response = await handleChatCompletions({
+      body: { model: 'smart', tools, messages: [{ role: 'user', content: 'inspect' }] },
+      options: { splitContext: true }, outpostMgr: fakeMgr(server),
+    })
+    assert.equal(response.status, 200)
+    const { payload, threadId } = server.state.userMessages.at(-1)
+    assert.ok(frameBytes(threadId, payload) <= UPSTREAM_TEXT_LIMIT)
+    assert.ok(tools.every(tool => payload.custom_prompt.includes(`${tool.name}(flag_0!: boolean`)))
   } finally { await server.close() }
 })
 
@@ -650,6 +710,9 @@ test('splitContext propagates fragment and final-turn failures before streaming 
   for (const [event, status, final] of [
     [{ type: 'error', code: 'usage_limit' }, 429],
     [{ type: 'guardrail_blocked', payload: { code: 'usage_limit' } }, 429],
+    [{ type: 'guardrail_blocked' }, 400],
+    [{ type: 'error', payload: { message: 'That content did not pass our automated check.' } }, 400],
+    [{ type: 'guardrail_blocked' }, 400, true],
     [{ type: 'tool_start' }, 502],
     [{ type: 'turn_aborted' }, 499],
     [{ type: 'stream_ended' }, 502],
@@ -922,6 +985,79 @@ test('usage across agentic steps reports the latest prompt, not the sum', async 
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
+test('Quick content rejections never resend a reused thread', async () => {
+  for (const event of [
+    { type: 'guardrail_blocked', payload: { reason: 'blocked' } },
+    { type: 'error', message: 'That content did not pass our automated check. Try asking again.' },
+    { type: 'error', payload: { error: { message: 'That content did not pass our automated check.' } } },
+    { type: 'message_complete', payload: { text: 'That content did not pass our automated check. Try asking again - a small rephrase usually helps.' } },
+    { type: 'text_delta', payload: { delta: 'That content did not pass our automated check.' } },
+  ]) {
+    let first = true
+    const server = await startFakeQuick({ script(payload) {
+      if (!first) return [event, { type: 'message_complete', payload: {} }]
+      first = false
+      return defaultScript(payload)
+    } })
+    try {
+      const sessions = createSessionStore()
+      const messages = [{ role: 'user', content: 'opening' }]
+      const send = stream => handleChatCompletions({
+        sessions, body: { messages, model: 'smart', stream }, outpostMgr: fakeMgr(server),
+      })
+      messages.push((await (await send(false)).json()).choices[0].message, { role: 'user', content: 'second' })
+      const response = await send(true)
+      assert.equal(server.state.userMessages.length, 2)
+      assert.equal(server.state.userMessages[0].threadId, server.state.userMessages[1].threadId)
+      assert.equal(response.status, 400)
+      assert.equal((await response.json()).error.type, 'content_filter')
+    } finally { await server.close() }
+  }
+})
+
+test('Quick late content rejection is a stream error without a success finish', async () => {
+  const server = await startFakeQuick({ script: () => [
+    { type: 'text_delta', payload: { delta: 'partial' } },
+    { type: 'guardrail_blocked', payload: { message: 'blocked' } },
+  ] })
+  try {
+    const response = await handleChatCompletions({
+      outpostMgr: fakeMgr(server), body: { model: 'smart', stream: true, messages: [{ role: 'user', content: 'test' }] },
+    })
+    const events = await readSse(response)
+    assert.deepEqual(events.at(-2).error, { message: 'blocked', type: 'content_filter', code: 400 })
+    assert.equal(events.some(event => event.choices?.[0].finish_reason), false)
+    assert.equal(events.at(-1).done, true)
+  } finally { await server.close() }
+})
+
+test('delayed rejection after the header deadline and quoted text', async () => {
+  const phrase = 'That content did not pass our automated check.'
+  for (const suffix of ['', ' This sentence is an example.']) {
+    const server = await startFakeQuick({ script: async () => {
+      await new Promise(resolve => setTimeout(resolve, 55))
+      return [
+        { type: 'text_delta', payload: { delta: phrase.slice(0, 12) } },
+        { type: 'text_delta', payload: { delta: phrase.slice(12) + suffix } },
+        { type: 'message_complete', payload: {} },
+      ]
+    } })
+    try {
+      const response = await handleChatCompletions({
+        body: { model: 'smart', stream: true, messages: [{ role: 'user', content: 'test' }] },
+        options: { headerWaitMs: 15 }, outpostMgr: fakeMgr(server),
+      })
+      assert.equal(response.status, 200)
+      const events = await readSse(response)
+      if (suffix) assert.equal(events.find(event => event.choices?.[0].delta.content)?.choices[0].delta.content, phrase + suffix)
+      else {
+        assert.equal(events.at(-2).error.type, 'content_filter')
+        assert.equal(events.some(event => event.choices?.[0].finish_reason), false)
+      }
+    } finally { await server.close() }
+  }
+})
+
 test('streaming returns headers after headerWaitMs even while Quick is silent', async () => {
   let emitted = false
   const f = await startFakeQuick({
@@ -968,6 +1104,43 @@ test('an error event before headerWaitMs still fails with an HTTP status', async
     await f.close()
   }
 })
+
+for (const stream of [false, true]) {
+  test(`server turn_aborted after partial output fails without replay (stream=${stream})`, async () => {
+    const server = await startFakeQuick({
+      script: payload => server.state.userMessages.length === 1 ? defaultScript(payload) : [
+        { type: 'text_delta', payload: { delta: 'partial' } },
+        { type: 'turn_aborted' },
+      ],
+    })
+    try {
+      const sessions = createSessionStore()
+      const messages = [{ role: 'user', content: 'first' }]
+      const send = streaming => handleChatCompletions({
+        body: { model: 'smart', messages, stream: streaming }, sessions, outpostMgr: fakeMgr(server),
+      })
+      const first = await (await send(false)).json()
+      messages.push(first.choices[0].message, { role: 'user', content: 'second' })
+      const response = await send(stream)
+      if (stream) {
+        assert.equal(response.status, 200)
+        const events = await readSse(response)
+        assert.ok(events.some(event => event.choices?.[0].delta.content === 'partial'))
+        assert.equal(events.at(-2).error?.code, 502)
+        assert.match(events.at(-2).error.message, /turn_aborted/)
+        assert.ok(events.at(-1).done)
+        assert.ok(!events.some(event => event.choices?.[0].finish_reason))
+      } else {
+        assert.equal(response.status, 502)
+        assert.match((await response.json()).error.message, /turn_aborted/)
+      }
+      const sent = server.state.userMessages
+      assert.equal(sent.length, 2)
+      assert.equal(sent[1].threadId, sent[0].threadId)
+      assert.equal(server.state.stopGenerations.length, 0)
+    } finally { await server.close() }
+  })
+}
 
 test('tool_start surfaces as [Quick: name] reasoning; showQuickTools:false hides it', async () => {
   const f = await startFakeQuick({
@@ -1026,6 +1199,37 @@ test('idle watchdog aborts a silent turn, sends stop_generation, never retries',
   } finally {
     await f.close()
   }
+})
+
+test('cancelling a silent SSE response stops generation', { timeout: 5000 }, async () => {
+  const started = Promise.withResolvers()
+  const server = await startFakeQuick({ script: () => { started.resolve(); return [] } })
+  try {
+    const response = await handleChatCompletions({
+      body: { model: 'smart', stream: true, messages: [{ role: 'user', content: 'wait' }] },
+      options: { headerWaitMs: 40, idleTimeoutMs: 5000 }, outpostMgr: fakeMgr(server),
+    })
+    await started.promise
+    await response.body.cancel()
+    for (let attempt = 0; attempt < 30 && !server.state.stopGenerations.length; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    assert.equal(server.state.stopGenerations.length, 1)
+  } finally { await server.close() }
+})
+
+test('the Magpie fetch adapter honors the Request abort signal', async () => {
+  const { _internal } = await import('../index.mjs')
+  const server = await startFakeQuick({})
+  try {
+    const send = _internal.makeFetch(fakeMgr(server), {})
+    const response = await send(new Request('http://localhost/v1/chat/completions', {
+      method: 'POST', signal: AbortSignal.abort(),
+      body: JSON.stringify({ model: 'smart', messages: [{ role: 'user', content: 'cancelled' }] }),
+    }))
+    assert.equal(response.status, 499)
+    assert.equal(server.state.userMessages.length, 0)
+  } finally { await server.close() }
 })
 
 test('client abort during silence ends the turn promptly and sends stop_generation', async () => {
@@ -1225,6 +1429,42 @@ test('client-tool match is case-insensitive but emits the canonical spelling', a
 })
 
 // ---------- post-salvage history repair ----------
+
+test('salvage accepts a stop acknowledgement but a new turn_aborted still retries before output', async () => {
+  const server = await startFakeQuick({
+    staleStop: 'turn_aborted',
+    script: payload => {
+      if (server.state.userMessages.length === 1) return nativeWriteSeq().slice(0, 4)
+      if (server.state.userMessages.length === 2) return [{ type: 'turn_aborted', turn_message_id: payload.message_id }]
+      return defaultScript(payload)
+    },
+  })
+  try {
+    const outpost = await fakeMgr(server).ensure()
+    const sessions = createSessionStore()
+    const messages = [{ role: 'user', content: 'write a file' }]
+    const send = () => handleChatCompletions({
+      body: { model: 'smart', messages, tools: [fnTool('Write')] },
+      options: { toolConvention: 'tag', idleTimeoutMs: 1500 }, sessions, outpostMgr: { ensure: async () => outpost },
+    })
+    const first = await (await send()).json()
+    const { message, finish_reason } = first.choices[0]
+    assert.equal(finish_reason, 'tool_calls')
+    assert.equal(message.tool_calls.length, 1)
+    assert.equal(message.tool_calls[0].function.name, 'Write')
+    messages.push(message, { role: 'tool', tool_call_id: message.tool_calls[0].id, content: 'file created' })
+    const second = await send()
+    assert.equal(second.status, 200)
+    assert.match((await second.json()).choices[0].message.content, /echo:/)
+    const sent = server.state.userMessages
+    assert.equal(server.state.sessionConnects.length, 1)
+    assert.equal(server.state.stopGenerations.length, 1)
+    assert.equal(server.state.stopGenerations[0].thread_id, sent[0].threadId)
+    assert.equal(sent.length, 3)
+    assert.equal(sent[1].threadId, sent[0].threadId)
+    assert.notEqual(sent[2].threadId, sent[0].threadId)
+  } finally { await server.close() }
+})
 
 test('after a native salvage, the next reused turn restates the call once, before the tool result', async () => {
   // Turn 1 natively calls Write (salvage → stop_generation). Turns 2+ answer
@@ -3062,10 +3302,12 @@ test('session-key fallback rejects gateway call_text_N results the entry never m
 
 test('mid-stream "Something went wrong" cutoff after reasoning drains stale tail and continues in-stream on the same thread', async () => {
   let turnNum = 0
+  let stoppedMessageId
   const f = await startFakeQuick({
-    script: () => {
+    script: payload => {
       turnNum++
       if (turnNum === 1) {
+        stoppedMessageId = payload.message_id
         return [
           { type: 'message_start', payload: { role: 'assistant' } },
           { type: 'thinking_delta', payload: { delta: 'Planning the voxel village terrain and observation tower.' } },
@@ -3080,6 +3322,7 @@ test('mid-stream "Something went wrong" cutoff after reasoning drains stale tail
       return [
         { type: 'message_start', payload: { role: 'assistant' } },
         { type: 'thinking_delta', payload: { delta: 'Resuming from observation tower and emitting Write.' } },
+        { type: 'turn_aborted', turn_message_id: stoppedMessageId },
         { type: 'text_delta', payload: { delta: '```json\n{"status":"need_tool","calls":[{"name":"Write","input":{"file_path":"scene.js","content":"ok"}}]}\n```' } },
         { type: 'turn_usage', payload: { input_tokens: 120, output_tokens: 40 } },
         { type: 'message_complete', payload: {} },

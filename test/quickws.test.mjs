@@ -18,6 +18,45 @@ function socketFor(fake) {
   })
 }
 
+test('open transport still waits for the Quick handshake', async () => {
+  const socket = socketFor({})
+  socket.ws = { readyState: 1 }
+  let finish
+  socket.connecting = new Promise(resolve => { finish = resolve })
+  let ready = false
+  const pending = socket.connect().then(() => { ready = true })
+  await sleep(5)
+  const early = ready
+  finish()
+  await pending
+  assert.equal(early, false)
+})
+
+test('reconnect releases parked turns and accepts a new one', { timeout: 5000 }, async () => {
+  const started = Promise.withResolvers()
+  const fake = await startFakeQuick({ script: payload => {
+    if (payload.text !== 'wait') return defaultScript(payload)
+    started.resolve()
+    return []
+  } })
+  const socket = socketFor(fake)
+  try {
+    await socket.connect()
+    const pending = (async () => {
+      for await (const event of socket.turn('single', { text: 'wait' })) {
+        if (event.type === 'message_complete') return 'unexpected completion'
+      }
+      return 'success'
+    })().catch(error => error.kind)
+    await started.promise
+    await socket.reconnect()
+    assert.equal(await Promise.race([pending, sleep(500).then(() => 'stuck')]), 'ws')
+    const events = []
+    for await (const event of socket.turn('single', { text: 'again' })) events.push(event.type)
+    assert.ok(events.includes('message_complete'))
+  } finally { await socket.close(); await fake.close() }
+})
+
 test('stop() settle: next turn waits out the stale tail; stray terminals do not end it', async () => {
   const f = await startFakeQuick({
     script: async (p) => {
@@ -99,6 +138,25 @@ test('stop() settle falls back to the 3s timeout when no terminal arrives', asyn
   assert.ok(elapsed >= 2900, `settle should have waited the full timeout, took ${elapsed}ms`)
   await socket.close()
   await f.close()
+})
+
+test('turn_aborted acknowledging our stop ends only the stopped waiter', { timeout: 5000 }, async () => {
+  const server = await startFakeQuick({
+    staleStop: 'turn_aborted',
+    script: () => [{ type: 'text_delta', payload: { delta: 'partial' } }],
+  })
+  const socket = socketFor(server)
+  try {
+    const threadId = crypto.randomUUID()
+    const turn = socket.turn(threadId, { text: 'test', message_id: crypto.randomUUID() })
+    assert.equal((await turn.next()).value.type, 'text_delta')
+    await socket.stop(threadId)
+    assert.equal((await turn.next()).done, true)
+    assert.equal(server.state.stopGenerations.length, 1)
+  } finally {
+    await socket.close()
+    await server.close()
+  }
 })
 
 test('status events carrying only payload.thread_id reach their own thread, not every waiter', async () => {
