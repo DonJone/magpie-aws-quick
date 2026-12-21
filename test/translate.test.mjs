@@ -269,10 +269,10 @@ test('pickImages upload caps: count, per-image size and total bytes', () => {
   const r3 = pickImages([{ role: 'user', content: [imgPart(atCap)] }], 1024, { upload: true })
   assert.equal(r3.toUpload.length, 1)
 
-  // total decoded budget: two ~2.6 MiB images exceed 5 MiB together
-  const two = b64(Math.floor(MAX_UPLOAD_TOTAL_BYTES / 2) + 1024)
-  const r4 = pickImages([{ role: 'user', content: [imgPart(two), imgPart(two)] }], 1024, { upload: true })
-  assert.equal(r4.toUpload.length, 1)
+  // total decoded budget: three images totaling over MAX_UPLOAD_TOTAL_BYTES (each under MAX_UPLOAD_IMAGE_BYTES)
+  const chunk = b64(Math.floor(MAX_UPLOAD_TOTAL_BYTES / 3) + 1024)
+  const r4 = pickImages([{ role: 'user', content: [imgPart(chunk), imgPart(chunk), imgPart(chunk)] }], 1024, { upload: true })
+  assert.equal(r4.toUpload.length, 2)
   assert.equal(r4.skipped, 1)
 })
 

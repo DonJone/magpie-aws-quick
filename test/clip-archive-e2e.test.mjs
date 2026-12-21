@@ -179,3 +179,27 @@ test('the single-item frame still stays inside the transport budget', async () =
   const sent = await sendWith(oneBigTool(), { clipArchive: true, toolConvention: 'tag' })
   assert.ok(Buffer.byteLength(sent.text) < 60 * 1024, `frame is ${Buffer.byteLength(sent.text)} bytes`)
 })
+
+test('clipArchive archives a single oversized fresh tool result in default jsonMode (not silently sliced to 12KB)', async () => {
+  const sent = await sendWith(oneBigTool(), { clipArchive: true })
+  assert.match(sent.text, /archived verbatim/)
+  assert.match(sent.text, /Full text on disk: /)
+  assert.match(sent.text, /`exec_command`/)
+  const file = sent.text.match(/Full text on disk: (\S+)/)[1]
+  assert.ok(existsSync(file), `archive file missing: ${file}`)
+  assert.ok(readFileSync(file, 'utf8').includes('L'.repeat(90000)), 'the full tool result must be archived verbatim in jsonMode')
+  assert.ok(Buffer.byteLength(sent.text) < 60 * 1024, `frame is ${Buffer.byteLength(sent.text)} bytes`)
+})
+
+test('clipArchive in jsonMode leaves stale oversized tool results alone (sliced, not archived)', async () => {
+  const before = clips().length
+  const sent = await sendWith([
+    { role: 'user', content: 'run the build' },
+    { role: 'assistant', content: 'running it' },
+    { role: 'tool', name: 'exec_command', content: 'S'.repeat(30000) },
+    { role: 'assistant', content: 'build finished' },
+    { role: 'user', content: 'thanks' },
+  ], { clipArchive: true })
+  assert.doesNotMatch(sent.text, /archived verbatim/)
+  assert.equal(clips().length, before, 'stale tool result in jsonMode must not be archived')
+})
